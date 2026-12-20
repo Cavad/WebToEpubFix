@@ -9,7 +9,7 @@ class PatreonParser extends Parser {
 
     async getChapterUrls(dom) {
         if (this.isCollectionList(dom)) {
-            return this.getCollectionLinks(dom);
+            return this.getCollectionChapters(dom);
         }
         let cards = [...dom.querySelectorAll("div[data-tag='post-card']")];
         return cards
@@ -17,34 +17,106 @@ class PatreonParser extends Parser {
             .map(s => this.cardToChapter(s)).reverse();
     }
 
-    getCollectionLinks(dom) {
-        let getTitle = (e) => {
-            return [...e.querySelectorAll("span.LineClamp-module__N_eOMG__lineClamp1")]
-                .map(s => s.textContent.trim())
-                .join(" ");
-        };
+    static collectionId(url) {
+        return new URL(url).pathname.match(/^\/collection\/(\d+)/)?.[1] ?? null;
+    }
 
-        if (this.isCondensedView(dom))
-        {
-            let getLink = (e) => {
-                return e.querySelector("a");
-            };
-            // The SVG check skips all locked chapters.
-            let linksContainer = [...dom.querySelectorAll("div.ListPost-module__d2AM5a__listPost:not(:has(svg[data-tag='IconLock']))")];
-            return linksContainer.map(linkContainer => {
-                return {
-                    sourceUrl: getLink(linkContainer).href,
-                    title: getTitle(linkContainer),
-                };
-            });
+    static apiUrl(path, params) {
+        let url = new URL("https://www.patreon.com/api/" + path);
+        for (let [key, value] of Object.entries(params)) {
+            url.searchParams.set(key, value);
         }
-        
-        // The SVG check skips all locked chapters.
-        let links = [...dom.querySelectorAll("a.CollectionPostList-module__IhO0fW__gridCard:not(:has(svg[data-tag='IconLock']))")];
-        return links.map(link => ({
-            sourceUrl: link.href,
-            title: getTitle(link),
-        }));
+        return url.href;
+    }
+
+    // Collection pages are rendered client side with hashed CSS class names
+    // that change whenever Patreon redeploys, and only load posts as you scroll.
+    // The JSON API is stable and returns the whole list, so use it instead.
+    fetchCollectionInfo(dom) {
+        let id = PatreonParser.collectionId(dom.baseURI);
+        if (this.collectionInfo?.id !== id) {
+            let url = PatreonParser.apiUrl("collection/" + id, {
+                "include": "campaign",
+                "fields[collection]": "title,description,num_posts,thumbnail",
+                "fields[campaign]": "name,vanity",
+                "json-api-version": "1.0"
+            });
+            this.collectionInfo = {id, promise: HttpClient.fetchJson(url).then(xhr => {
+                let json = xhr.json;
+                let campaignId = json.data.relationships?.campaign?.data?.id;
+                let campaign = json.included?.find(i => i.type === "campaign" && i.id === campaignId);
+                let attributes = json.data.attributes;
+                return {
+                    title: attributes.title,
+                    description: attributes.description,
+                    cover: attributes.thumbnail?.original ?? attributes.thumbnail?.default ?? null,
+                    author: campaign?.attributes?.name ?? null,
+                    campaignId: campaignId
+                };
+            })};
+        }
+        return this.collectionInfo.promise;
+    }
+
+    async getCollectionChapters(dom) {
+        let collection = await this.fetchCollectionInfo(dom);
+        let url = PatreonParser.apiUrl("posts", {
+            "filter[collection_id]": PatreonParser.collectionId(dom.baseURI),
+            "filter[campaign_id]": collection.campaignId,
+            "filter[contains_exclusive_posts]": "true",
+            "filter[is_draft]": "false",
+            "sort": "collection_order",
+            "fields[post]": "title,url,current_user_can_view,published_at",
+            "json-api-use-default-includes": "false",
+            "json-api-version": "1.0"
+        });
+        let posts = [];
+        let seen = new Set();
+        while (url && !seen.has(url)) {
+            seen.add(url);
+            let json = (await HttpClient.fetchJson(url)).json;
+            posts.push(...(json.data ?? []));
+            url = json.links?.next;
+        }
+        return PatreonParser.collectionPostsToChapters(posts);
+    }
+
+    static collectionPostsToChapters(posts) {
+        // Many creators sort collections newest first; an EPUB should start at chapter 1.
+        let first = Date.parse(posts[0]?.attributes?.published_at);
+        let last = Date.parse(posts[posts.length - 1]?.attributes?.published_at);
+        if (last < first) {
+            posts = [...posts].reverse();
+        }
+        // Locked posts are skipped; the API reports access for the signed-in user.
+        return posts
+            .filter(p => p.attributes.current_user_can_view !== false)
+            .map(p => ({
+                sourceUrl: p.attributes.url,
+                title: p.attributes.title?.trim() || p.attributes.url
+            }));
+    }
+
+    async loadEpubMetaInfo(dom) {
+        if (this.isCollectionList(dom)) {
+            try {
+                let info = await this.fetchCollectionInfo(dom);
+                this.collectionTitle = info.title;
+                this.collectionAuthor = info.author;
+                this.collectionCover = info.cover;
+                this.collectionDescription = info.description;
+            } catch (error) {
+                this.collectionInfo = null;
+                ErrorLog.log(error);
+            }
+        }
+    }
+
+    extractDescription(dom) {
+        if (this.isCollectionList(dom) && this.collectionDescription) {
+            return this.collectionDescription;
+        }
+        return super.extractDescription(dom);
     }
 
     cardToChapter(card) {
@@ -69,7 +141,31 @@ class PatreonParser extends Parser {
         return Parser.findConstructedContent(dom);
     }
 
+    static postId(url) {
+        let path = new URL(url).pathname;
+        return /^\/(?:[^/]+\/)?posts\//.test(path) ? path.match(/(\d+)\/?$/)?.[1] ?? null : null;
+    }
+
     async fetchChapter(url) {
+        let id = PatreonParser.postId(url);
+        if (id !== null) {
+            let apiUrl = PatreonParser.apiUrl("posts/" + id, {
+                "fields[post]": "title,content,content_json_string,image,post_type,current_user_can_view",
+                "json-api-use-default-includes": "false",
+                "json-api-version": "1.0"
+            });
+            let attributes = (await HttpClient.fetchJson(apiUrl)).json?.data?.attributes;
+            if (attributes?.content || attributes?.content_json_string) {
+                return this.jsonToHtml(attributes, url);
+            }
+            if (attributes?.current_user_can_view === false) {
+                throw new Error("Patreon post is locked for your account: " + url);
+            }
+        }
+        return this.fetchChapterFromPage(url);
+    }
+
+    async fetchChapterFromPage(url) {
         let xhr = await HttpClient.wrapFetch(url);
         let postContent = xhr.responseXML.querySelector("div.patreon-post-content");
         if (postContent !== null) {
@@ -299,6 +395,9 @@ class PatreonParser extends Parser {
     }
 
     extractTitleImpl(dom) {
+        if (this.isCollectionList(dom) && this.collectionTitle) {
+            return this.collectionTitle;
+        }
         return dom.querySelector("h1").textContent + " Patreon"  ;
     }
 
@@ -311,6 +410,9 @@ class PatreonParser extends Parser {
     }
 
     extractCollectionAuthor(dom) {
+        if (this.collectionAuthor) {
+            return this.collectionAuthor;
+        }
         let title = dom.querySelector("h1");
         let parent = title.parentNode;
         while (parent.querySelector("a") == null) {
@@ -328,6 +430,9 @@ class PatreonParser extends Parser {
 
 
     extractCollectionCover(dom) {
+        if (this.collectionCover) {
+            return this.collectionCover;
+        }
         let divsWithPicutres = dom.querySelectorAll("div[src]");
         if (divsWithPicutres.length == 0) {
             return null;
@@ -337,10 +442,5 @@ class PatreonParser extends Parser {
 
     isCollectionList(dom) {
         return new URL(dom.baseURI).pathname.startsWith("/collection/");
-    }
-
-    isCondensedView(dom) {
-        let url = new URL(dom.baseURI);
-        return url.searchParams.get("view") === "condensed";
     }
 }
